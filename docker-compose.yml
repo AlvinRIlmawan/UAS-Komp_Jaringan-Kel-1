@@ -1,0 +1,106 @@
+services:
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    hostname: rabbitmq
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    environment:
+      RABBITMQ_DEFAULT_USER: etluser
+      RABBITMQ_DEFAULT_PASS: etlpass
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    restart: unless-stopped
+
+  worker_extract:
+    build: .
+    command: celery -A celery_app:app worker -Q extract -n extract@%h -l INFO --concurrency=2
+    environment: &app_env
+      RABBITMQ_URL: amqp://etluser:etlpass@rabbitmq:5672//
+      DATABASE_PATH: /app/data/disaster_aggregator.db
+      HISTORY_DAYS: 365
+    volumes: &app_volumes
+      - ./data:/app/data
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+
+  worker_transform:
+    build: .
+    command: celery -A celery_app:app worker -Q transform -n transform@%h -l INFO --concurrency=2
+    environment: *app_env
+    volumes: *app_volumes
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+
+  worker_load:
+    build: .
+    command: celery -A celery_app:app worker -Q load -n load@%h -l INFO --concurrency=1
+    environment: *app_env
+    volumes: *app_volumes
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+
+  worker_benchmark:
+    build: .
+    command: celery -A celery_app:app worker -Q benchmark -n benchmark@%h -l INFO --concurrency=2
+    environment: *app_env
+    volumes: *app_volumes
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+
+  worker_events:
+    build: .
+    command: celery -A celery_app:app worker -Q topic_all_events,topic_completed_events,fanout_audit,fanout_dashboard,fanout_alerts -n events@%h -l INFO --concurrency=2
+    environment: *app_env
+    volumes: *app_volumes
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+
+  beat:
+    build: .
+    command: celery -A celery_app:app beat -l INFO --schedule=/app/data/celerybeat-schedule
+    environment: *app_env
+    volumes: *app_volumes
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+
+  flower:
+    build: .
+    command: celery -A celery_app:app flower --address=0.0.0.0 --port=5555 --broker_api=http://etluser:etlpass@rabbitmq:15672/api/
+    environment: *app_env
+    ports:
+      - "5555:5555"
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+
+  cli:
+    build: .
+    entrypoint: ["python", "cli.py"]
+    environment: *app_env
+    volumes: *app_volumes
+    profiles: ["tools"]
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+
+volumes:
+  rabbitmq_data:
